@@ -1,116 +1,171 @@
-# Masterclass: FinTech Ledger Infrastructure System Design
+# Production Ledger Infrastructure System Design
 
-Welcome. Today, we are going to dissect the architecture of a production-grade FinTech ledger. If you've ever built a basic e-commerce app, you might think tracking money is as simple as `UPDATE accounts SET balance = balance - 50`. 
-
-**In the FinTech world, that single line of code will bankrupt your company.**
-
-We are going to walk through the system we just built, exploring the concepts, the traps, and the architectural decisions required to build a resilient financial engine.
+This documentation outlines the architecture, design choices, and operational details of the digital wallet core financial ledger engine.
 
 ---
 
-## 1. The Core Shift: Why CRUD is Dead in Finance
+## 1. Architectural Foundation: Append-Only Immutable Ledger
 
-In a typical CRUD (Create, Read, Update, Delete) system, state is mutable. If Alice sends Bob $50, you subtract $50 from Alice's balance column and add it to Bob's. 
+Typical software applications manipulate account balances by executing direct updates like `UPDATE accounts SET balance = balance - amount`. In financial systems, direct balance modification is dangerous because it destroys history, limits auditability, and introduces database locks.
 
-Why is this forbidden in our system?
-1. **Auditability:** If Alice's balance says $10 tomorrow, *how did it get there?* A mutable column loses history. 
-2. **Immutability:** Financial regulators demand an immutable trail. 
-3. **Race Conditions:** Direct updates are notoriously vulnerable to race conditions under heavy load.
+### The Double-Entry Constraint
+This system models balance as a derived view. The primary source of truth is an append-only log of immutable ledger entries. Every financial transaction generates at least two ledger entries: a DEBIT (negative amount) and a CREDIT (positive amount). 
 
-### The Solution: Double-Entry Accounting
-Instead of a `balance` column, the source of truth is an append-only log of `LedgerEntries`. 
-
-> **The Golden Invariant:** Every financial transaction must generate at least two ledger entries (a Debit and a Credit), and their sum must always equal strictly zero (`Σ Entries = 0`). 
-
-If Alice sends Bob $50, we write:
-*   Alice: `-50` (DEBIT)
-*   Bob: `+50` (CREDIT)
-The sum is zero. Money was neither created nor destroyed.
+The sum of all ledger entry amounts for any transaction must equal zero. This invariant represents the conservation of value: money is neither created nor destroyed, only moved between accounts.
 
 ---
 
-## 2. Domain-Driven Design (DDD) Concepts
+## 2. Domain-Driven Design (DDD) Modelling
 
-To enforce these rules safely, we used DDD to model our business logic.
+To protect core financial rules, the codebase strictly segregates domain business constraints from persistence and communication layers.
 
-### Value Objects: The `Money` Class
-Money is not a primitive integer or float. Using floating-point numbers for finance is a catastrophic mistake due to IEEE 754 precision loss (`0.1 + 0.2 = 0.30000000000000004`). 
-*   **Decision:** We modeled `Money` as an immutable Value Object utilizing Python's `Decimal` type.
-*   **Invariant:** You cannot add `USD` to `EUR`. The `Money` object strictly validates currency matching before allowing arithmetic.
+### Value Object: Money
+Money is represented as a structured object, not a floating-point number. Floats are subject to decimal rounding errors that are unacceptable in financial accounting.
+- **Precision**: Modeled using python's arbitrary-precision `Decimal` type.
+- **Safety**: The `Money` object holds a currency code (e.g. USD, EUR). Operations like addition and subtraction validate currency matching at runtime and raise errors on mismatch, preventing cross-currency leakage.
 
-### Aggregates: The Transaction Boundary
-An Aggregate is a cluster of domain objects treated as a single unit. Our `TransactionAggregate` groups the `LedgerEntry` objects belonging to a single transaction. Before anything is persisted, the Aggregate calls its `validate()` method to enforce the Golden Invariant (sum = 0).
-
----
-
-## 3. CQRS: Command Query Responsibility Segregation
-
-We physically separated our codebase into `selectors.py` (Reads/Queries) and `services.py` (Writes/Commands).
-
-### The Read Problem: Performance Optimization
-If the true balance is `SELECT SUM(amount) FROM ledger_entries`, what happens when an account has 10 million transactions? Running that query on every page load would cripple the database.
-
-*   **Our Decision: The Projection / Read Model.**
-We added a `cached_balance` column to the `AccountModel`. When a transfer occurs, our Command layer computes the new balance and updates this projection. The Selector layer simply reads `cached_balance` (an O(1) operation taking <10ms). 
-*   **Safety Net:** The ledger remains the source of truth. If the `cached_balance` is ever corrupted or suspected of drifting, we can completely rebuild it by re-summing the immutable ledger entries.
+### Aggregates and Invariant Enforcement
+The `TransactionAggregate` groups all ledger entries for a single transaction. Before database commit, the aggregate invokes `validate()`, checking that entries balance to zero grouped by currency.
 
 ---
 
-## 4. Concurrency & Race Conditions: The Double-Spend Problem
+## 3. High Performance Reads: Balance Projections
 
-Imagine Alice has $100. She opens two tabs and simultaneously tries to send $80 to Bob and $80 to Charlie.
-1. Tab 1 checks balance: $100. (Valid)
-2. Tab 2 checks balance: $100. (Valid)
-3. Tab 1 deducts $80. Balance: $20.
-4. Tab 2 deducts $80. Balance: -$60.
+Calculating account balance by running `SELECT SUM(amount) FROM ledger_entries` on every request introduces a performance bottleneck when accounts accumulate millions of entries.
 
-> Alice has successfully spent $160 when she only had $100. This is the "Double-Spend" vulnerability.
-
-### The Solution: Optimistic Locking
-We had two choices: Pessimistic Locking (`SELECT FOR UPDATE`) or Optimistic Locking.
-We chose **Optimistic Locking**. 
-
-We added a `version` integer column to the `AccountModel` managed natively by SQLAlchemy. 
-When Tab 1 reads the account, it sees `version=1`. When Tab 2 reads it, it sees `version=1`. 
-When Tab 1 commits, the database does: `UPDATE ... WHERE id=alice AND version=1`. It succeeds, and the version becomes 2.
-When Tab 2 commits, it tries: `UPDATE ... WHERE id=alice AND version=1`. The database finds 0 rows (because the version is now 2). SQLAlchemy throws a `StaleDataError`, and the transaction rolls back, completely neutralizing the double-spend attempt.
+### CQRS and Projections
+The system segregates Writes (Commands) from Reads (Queries):
+- **Command Path**: When a transaction is committed, the service layer updates a `cached_balance` column on the parent account.
+- **Query Path**: Reads query the `cached_balance` projection, achieving sub-millisecond lookup times (O(1)).
+- **Ledger Auditing**: The ledger remains the source of truth. The `GET /accounts/{id}/balance` endpoint returns both the `cached_balance` (projection) and a freshly aggregated `derived_balance` (sum of ledger entries) alongside a consistency flag (`is_consistent`), allowing automated drift detection.
 
 ---
 
-## 5. In-Flight Money: Two-Phase Transfers
+## 4. Concurrency Safety: Optimistic Locking
 
-In modern FinTech, a transaction rarely completes instantly. It must pass through internal risk engines or third-party gateways. We cannot simply write a `SUCCESS` transaction and hope it clears.
+To prevent race conditions where a user executes multiple transfers simultaneously to spend more funds than available (double-spending), the system uses Optimistic Locking.
 
-*   **Phase 1 (Reserve):** `initiate_transfer()` validates the sender's balance and deducts the funds from their `cached_balance` to prevent them from spending it elsewhere. It creates a `DEBIT` entry on the ledger marked as **`PENDING`**. No credit is issued yet.
-*   **Phase 2 (Commit):** Once the Risk engine approves, `commit_transfer()` updates the pending debit to `SUCCESS` and issues the `CREDIT` to the receiver.
-*   **Phase 2 (Rollback):** If risk denies it, `fail_transfer()` marks the debit `FAILED` and refunds the `cached_balance`.
-
-This state machine ensures money is never lost in limbo.
+The `AccountModel` contains an integer `version` managed by the database. When a transfer is initiated, the current version of the sender's account is read. The database update statement is run with a filter condition `WHERE id = :id AND version = :version`. 
+If another concurrent process has updated the account first, the version check fails, no rows are updated, and SQLAlchemy raises a `StaleDataError`. The transaction rolls back safely, preventing overdraft.
 
 ---
 
-## 6. Distributed Systems & Idempotency
+## 5. Settlement Lifecycle: Two-Phase Commit
 
-Network calls fail. Clients timeout. If a user tries to deposit $50, but their phone loses connection before receiving the HTTP 200 OK, they will hit the "Submit" button again.
+To coordinate transfers with external risk engines or third-party networks, transfers are split into a two-phase process:
 
-Without protection, our server would process two $50 deposits.
-
-*   **Our Decision: Idempotency Keys.**
-Every write request requires an `Idempotency-Key` header. In `idempotency.py`, we implemented a dedicated lock table. 
-When a request arrives, we hash the payload and check the `IdempotencyKeyModel` table. 
-1. If the key doesn't exist, we lock it and process the transaction.
-2. If the key exists, we immediately return the previously saved `response_body` without executing any database writes.
-
-This guarantees that a user can retry a failed network request 1,000 times without duplicating a single financial transaction.
+1. **Phase 1: Initiate (Reserve)**:
+   The sender's funds are checked for availability. A `DEBIT` entry is appended to the ledger marked as `PENDING`. The sender's cached balance is immediately reduced to reserve the funds.
+2. **Phase 2: Settle (Commit / Fail)**:
+   Once the transaction is reviewed, the client issues a commit or fail action:
+   - **Commit**: The pending debit's status becomes `SUCCESS`, and a matching `CREDIT` entry is created to credit the receiver's account.
+   - **Fail**: The pending debit's status is updated to `FAILED`, and the reserved amount is credited back to the sender's cached balance.
 
 ---
 
-## Conclusion
+## 6. Distributed Tracing Middleware
 
-By treating our software not as a web app, but as an orchestrated state machine with strict mathematical invariants, we have built a ledger that is:
-1. **Accurate** (Double-entry log)
-2. **Fast** (CQRS Projections)
-3. **Safe** (Optimistic locking)
-4. **Resilient** (Idempotency & Two-Phase commits)
+Distributed tracing ensures full auditability of requests as they flow from the HTTP boundary through background processors and database write operations.
 
-This is what it means to be a Systems Engineer in the financial space.
+### Context Propagation
+The API registers Flask lifecycle hooks (`before_request` and `after_request`) that intercept and populate an `X-Correlation-ID` header.
+- **Context Handling**: A thread-safe `contextvars.ContextVar` tracks the active trace UUID.
+- **Database Tracking**: The database ORM models store the `correlation_id` directly in each `ledger_entries` row, providing a permanent trace linking database state changes back to specific HTTP requests.
+- **Event and Notification Tracing**: Domain events and notification alerts inherit the active context tracing ID automatically, logging trace traces for cross-system auditing.
+
+---
+
+## 7. Multi-Currency & Cross-Currency Transfers
+
+Digital wallets must support conversions across distinct currency accounts.
+
+### FX Provider
+A mock exchange rate service (`fx_provider.py`) maps static conversion pairs (e.g. USD, EUR, GBP, XAF, XOF, NGN, KES, GHS). The converting path can be queried via `GET /fx/convert`.
+
+### Cross-Currency Ledger Integration
+During cross-currency transfers, the transaction balances to zero for each currency group through internal clearing accounts named `fx_pool_<currency>`.
+For a USD to EUR transfer:
+1. Sender USD: Debit `-100.00 USD` (SUCCESS)
+2. Clearing USD: Credit `+100.00 USD` (SUCCESS)
+3. Clearing EUR: Debit `-92.00 EUR` (SUCCESS)
+4. Receiver EUR: Credit `+92.00 EUR` (SUCCESS)
+
+The sum of USD entries is `-100.00 + 100.00 = 0`. The sum of EUR entries is `-92.00 + 92.00 = 0`. This preserves the ledger double-entry invariant per currency group.
+
+---
+
+## 8. Decoupled Notifications
+
+A Pub-Sub dispatcher model handles side-effects like Email and SMS alerts.
+
+- **Event Emitters**: The service layer dispatches structured domain events (`DepositCompleted`, `TransferCompleted`, `TransferFailed`) to a registry of event listeners.
+- **Notification Services**: The `NotificationService` handles events by generating corresponding notifications, forwarding them to mock email or SMS providers, and retaining logs tagged with the transaction correlation ID.
+
+---
+
+## 9. Idempotency Key Checks
+
+To ensure retry safety across distributed networks, write routes (`/transfers/`, `/deposits/`) enforce an `Idempotency-Key` header.
+- The payload signature and key are stored in `idempotency_keys` table.
+- Duplicate requests return the cached response (JSON payload and HTTP status code) directly without executing any new database mutations.
+
+---
+
+## Project Structure
+
+```
+src/
+├── api/                  # HTTP Route Controllers & Swagger Specifications
+│   ├── responses.py      # Standard JSON response envelopes
+│   └── routes.py         # Flask-RESTX controllers & middlewares
+├── application/          # Service Layer Orchestration
+│   ├── idempotency.py    # Idempotent payload handlers
+│   ├── notifications.py  # Notification dispatchers
+│   ├── selectors.py      # Projection query paths
+│   └── services.py       # Core transaction commands & logic
+├── domain/               # Pure Core Domain Layer
+│   ├── events.py         # Financial event records
+│   ├── exceptions.py     # Domain-specific business exceptions
+│   └── models.py         # Entities, value objects & aggregates
+└── infrastructure/       # Database & Gateway Implementations
+    ├── database.py       # Database connection pool setup
+    ├── fx_provider.py    # Exchange rate conversion algorithms
+    ├── orm.py            # SQLAlchemy database tables & constraint schemas
+    └── payment_provider.py # Webhook signature verifiers
+```
+
+---
+
+## Local Setup & Testing
+
+### Installation
+1. Create and activate virtual environment:
+   ```bash
+   python3 -m venv venv
+   source venv/bin/activate
+   ```
+2. Install dependencies:
+   ```bash
+   pip install -r requirements.txt
+   ```
+3. Run migrations to initialize the database:
+   ```bash
+   alembic upgrade head
+   ```
+
+### Execution
+Run the Flask application:
+```bash
+python3 main.py
+```
+Examine the Swagger documentation by navigating to `http://localhost:5000/` in your browser.
+
+### Test Suites
+Run the test suite containing domain, database constraint, API, and trace propagation checks:
+```bash
+pytest -v
+```
+To run tests with coverage details:
+```bash
+pytest --cov=src -v
+```
